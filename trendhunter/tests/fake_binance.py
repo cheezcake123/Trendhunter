@@ -125,6 +125,8 @@ class FakeExchange:
         self.earn_fail_read = False      # True: list / position answer 503
         self.earn_drop_response = 0      # >0: carry out the next subscribe / redeem, then lose the answer
         self.earn_redeem_delay = 0.0     # seconds until redeemed USDT shows up in the spot wallet
+        self.earn_show_lag_s = 0.0       # seconds until a subscription shows in the Earn position (2026-12: ~1 h)
+        self.earn_unshown = []           # [(visible at, amount)] subscribed, not in the position yet
         self.earn_landing = []           # [(due time, amount)] redeemed, not yet in the wallet
         # ---- deposits and other wallets (v2.8, read only apart from FUNDING_MAIN)
         self.networks = [  # USDT networks as /sapi/v1/capital/config/getall lists them
@@ -465,8 +467,10 @@ class FakeExchange:
                 "canPurchase": True, "canRedeem": True, "isSoldOut": False, "status": "PURCHASING",
                 "latestAnnualPercentageRate": "0.05000000"}]}
         if op == "position" and method == "GET":
-            rows = [] if self.earn_usdt <= 0 else [{
-                "asset": "USDT", "productId": "USDT001", "totalAmount": f"{self.earn_usdt:.8f}", "canRedeem": True,
+            self.earn_unshown = [(t, a) for t, a in self.earn_unshown if t > self.clock()]
+            shown = self.earn_usdt - sum(a for _, a in self.earn_unshown)
+            rows = [] if shown <= 0 else [{
+                "asset": "USDT", "productId": "USDT001", "totalAmount": f"{shown:.8f}", "canRedeem": True,
                 "latestAnnualPercentageRate": "0.05000000", "cumulativeTotalRewards": f"{self.earn_rewards:.8f}",
                 "autoSubscribe": False}]
             return 200, {"total": len(rows), "rows": rows}
@@ -480,6 +484,8 @@ class FakeExchange:
                 return self.err(-6012, "Balance not enough")
             self.spot_bal["USDT"] -= amt
             self.earn_usdt += amt
+            if self.earn_show_lag_s > 0:
+                self.earn_unshown.append((self.clock() + self.earn_show_lag_s, amt))
             self.seq += 1
             self.earn_ops.append(("subscribe", dict(P)))
             if self.earn_drop_response > 0:

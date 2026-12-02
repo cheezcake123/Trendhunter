@@ -156,6 +156,56 @@ class OwnMoves(Base):
         self.assertEqual(self.nets(store), [12.0], "the deposit is booked once, the redemption never")
         self.assertAlmostEqual(self.ret(tr), r0, delta=0.02)
 
+    def test_earn_position_shown_late_is_not_a_withdrawal_then_a_deposit(self):
+        """2026-12-02 on the server: Binance showed a new flexible subscription in the position about an hour late.
+        The look right after parking re-read Earn, saw the old amount and booked -261 (withdrawal), then +261
+        (deposit) when the position caught up. The parked amount the bot booked itself stands until Binance shows
+        it."""
+        tr, tg, store = self.make(over={"spot_earn": True})
+        self.fake.earn_show_lag_s = 3600.0
+        tr.startup()
+        self.run_for(tr, 2 * DAY, step=60)
+        self.assertGreater(self.fake.earn_usdt, 5.0, "the daily job parked the idle USDT")
+        self.assertEqual(store.read_all("flows.jsonl"), [])
+        self.assertFalse([t for t in tg.texts() if "입금 감지" in t or "출금" in t and "감지" in t])
+        self.assertAlmostEqual(tr.state["spot"]["earn"]["held"], self.fake.earn_usdt, places=2)
+
+    def test_redeeming_soon_after_parking_while_binance_shows_it_late(self):
+        """The money is needed again within the grace time: the booking drops by what was redeemed, and neither
+        the redemption nor the late position becomes a flow."""
+        tr, tg, store = self.make(over={"spot_earn": True})
+        self.fake.earn_show_lag_s = 3600.0
+        tr.startup()
+        for _ in range(2 * 1440):           # until the first daily job has parked the idle USDT
+            self.tick(tr, 3)
+            if any(k == "subscribe" for k, _ in self.fake.earn_ops):
+                break
+        self.assertTrue(tr.state["spot"]["earn"].get("sub_pending"), "Binance does not show it yet")
+        self.tick(tr, 30)                   # ten minutes later, still not shown ...
+        tr.act_alloc(15.0)                  # ... the money is wanted for futures: the job runs again at once
+        self.tick(tr, 30)
+        self.assertTrue(any(k == "redeem" for k, _ in self.fake.earn_ops), "redeemed within the grace time")
+        self.run_for(tr, 4 * 3600, step=60)
+        self.assertEqual(store.read_all("flows.jsonl"), [])
+        self.assertAlmostEqual(tr.state["spot"]["earn"]["held"], self.fake.earn_usdt, places=2)
+
+    def test_parked_amount_never_shown_is_taken_as_read_in_the_end(self):
+        """A subscription Binance never shows (taken back): after the grace time the read amount wins."""
+        tr, tg, store = self.make(over={"spot_earn": True})
+        tr.startup()
+        self.run_for(tr, DAY)
+        parked = self.fake.earn_usdt
+        self.assertGreater(parked, 5.0)
+        E = tr.state["spot"]["earn"]
+        E["sub_pending"] = {"floor": E["held"] + 40.0, "ts": self.clock()}   # 40 more booked than Binance has
+        E["held"] = E["held"] + 40.0
+        tr.spot.earn_read(self.clock())
+        self.assertAlmostEqual(E["held"], parked + 40.0, places=2, msg="within the grace time the booking stands")
+        self.clock.advance(7 * 3600)
+        tr.spot.earn_read(self.clock())
+        self.assertAlmostEqual(E["held"], parked, places=2, msg="after it, what Binance shows")
+        self.assertIsNone(E.get("sub_pending"))
+
     def test_redeemed_usdt_that_never_arrives_is_money_that_left(self):
         tr, tg, store = self.make(over={"spot_earn": True})
         tr.startup()
