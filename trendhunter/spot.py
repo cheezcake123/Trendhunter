@@ -37,6 +37,7 @@ EARN_KEY = "USDT:earn"        # parked USDT in the quantity snapshot
 TRANSIT_KEY = "USDT:transit"  # redeemed from Earn, not yet seen in the wallet
 TRANSIT_MAX_S = 86400         # after a day, redeemed USDT that never arrived is money that left
 DEFER_MAX_S = 3600            # how long a look may be put off while Earn cannot be read
+SUB_GRACE_S = 6 * 3600        # a new subscription may show in Binance's Earn position late (2026-12-02: ~1 h)
 PAPER_EARN_ID = "PAPER-USDT"
 
 
@@ -484,7 +485,15 @@ class SpotManager:
         E["ts"] = now
         try:
             pos = self.ex.earn_position()
-            E["held"], E["rewards"] = round(pos["amount"], 8), pos["rewards"]
+            held = round(pos["amount"], 8)
+            pend = E.get("sub_pending")
+            if pend:
+                floor = float(pend.get("floor") or 0.0)
+                if held >= floor - 0.01 or now - float(pend.get("ts") or 0.0) > SUB_GRACE_S:
+                    E["sub_pending"] = None  # Binance shows it now (or never will: what it shows is the truth)
+                else:
+                    held = floor  # parked by us a moment ago, not in the position yet: the booking stands
+            E["held"], E["rewards"] = held, pos["rewards"]
             E["read_ts"] = now
             if pos.get("apr") is not None:
                 E["apr"] = pos["apr"]
@@ -539,9 +548,13 @@ class SpotManager:
             if self.watching() and not (isinstance(e, BinanceError) and (e.status or 0) < 500):
                 # it may have gone through: if the parked amount turns out lower, that USDT is on its way (_scan)
                 E["maybe_redeem"] = {"amount": held if whole else amount, "ts": now}
+                E["sub_pending"] = None  # only a fresh read can tell now how much is parked
             raise
         amount = held if whole else amount
         E["held"] = max(held - amount, 0.0)
+        pend = E.get("sub_pending")
+        if pend:  # a subscription Binance has not shown yet: what stays parked of it is less by this much
+            pend["floor"] = max(float(pend.get("floor") or 0.0) - amount, 0.0)
         if self.watching():  # still the sleeve's money until it shows up in the wallet (see _scan)
             if float(E.get("transit") or 0.0) <= 0.005:
                 E["transit_ts"] = now  # the clock runs from the oldest redemption that is still out
@@ -604,6 +617,7 @@ class SpotManager:
             return 0.0
         E = self.state["earn"]
         E["held"] = float(E.get("held") or 0.0) + amt
+        E["sub_pending"] = {"floor": E["held"], "ts": now}
         E["product"] = prod["id"]
         self._earn_book(now, "subscribe", amt, ref, "남는 USDT 예치")
         return amt
