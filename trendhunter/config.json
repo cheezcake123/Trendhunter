@@ -1,6 +1,6 @@
 {
   "bot_name": "TrendHunter",
-  "version": "2.9.2",
+  "version": "2.9.3",
   "spot_enabled": true,
   "alloc_spot_pct": 50,
   "alloc_band_pct": 10,
