@@ -83,11 +83,27 @@ class RunnerTest(unittest.TestCase):
             self.assertTrue(any(t.startswith("📊 상태") for t in sent))
             self.assertTrue(any(t.startswith("🔎 스캔") for t in sent))
             self.assertTrue(any(t.startswith("💰 성과") for t in sent))
-            self.assertTrue(any("봇이 정지됐습니다" in t for t in sent))
+            self.assertTrue(any("봇이 꺼집니다" in t and "다시 켜졌습니다" in t for t in sent))
             self.assertNotIn("Traceback", out)
             state = json.load(open(os.path.join(data, "state.json")))
             self.assertEqual(state["mode"], "paper")
+            self.assertTrue(state.get("stopped_at"))
             self.assertEqual(fake.trades, [])
+            # systemd starts it again (Ubuntu's automatic updates do this most days): it says it is back on
+            n = len(sent)
+            p = subprocess.Popen([sys.executable, os.path.join(ROOT, "bot.py"), "--data", data], env=env,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            deadline = time.time() + 30
+            while time.time() < deadline and not any("다시 켜졌습니다" in t and "꺼져 있었음" in t for t in sent[n:]):
+                time.sleep(0.5)
+            p.send_signal(signal.SIGTERM)
+            out, _ = p.communicate(timeout=20)
+            self.assertEqual(p.returncode, 0, out[-2000:])
+            back = [t for t in sent[n:] if t.startswith("✅ 다시 켜졌습니다")]
+            self.assertEqual(len(back), 1, sent[n:n + 3])
+            self.assertIn("(서버 재시작)", back[0])
+            self.assertIn("재개를 누를 필요는 없습니다", back[0])
+            self.assertFalse(any("TrendHunter v" in t and "시작" in t for t in sent[n:]), "not the first-start notice")
         finally:
             bn.shutdown()
             tg.shutdown()

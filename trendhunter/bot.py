@@ -87,6 +87,9 @@ DEP_WATCH_S = 48 * 3600       # after /address: deposits are followed this long 
 DEP_EVERY_S = 120
 
 WHATS_NEW = {
+    "2.9.3": "🆕 v2.9.3 — 봇이 꺼졌다 다시 켜지면 '✅ 다시 켜졌습니다 — N초 꺼져 있었음'으로 알려 줍니다. 재개를 "
+             "눌러야 하는지도 같이 적습니다. 서버가 매일 오후 3~4시쯤 자동 업데이트로 봇을 껐다 켜는 일은 알림 소리 없이 "
+             "조용히 지나갑니다(10분 넘게 꺼져 있었으면 소리 남).",
     "2.9.2": "🆕 v2.9.2 — 고침: 남는 USDT를 이자 예치에 넣은 직후 바이낸스가 예치 잔고를 늦게 보여 주면 "
              "출금(-)으로 잡았다가 나중에 입금(+)으로 다시 잡던 문제. 봇이 넣은 금액은 바이낸스에 보일 때까지(최대 "
              "6시간) 그대로 셉니다.",
@@ -208,6 +211,16 @@ def px(x):
 
 def tfl(tf):
     return tf.upper()
+
+
+def span(secs):
+    secs = int(round(secs))
+    if secs < 60:
+        return f"{secs}초"
+    if secs < 3600:
+        return f"{secs // 60}분"
+    h, m = divmod(secs // 60, 60)
+    return f"{h}시간 {m}분" if m else f"{h}시간"
 
 
 def netlist(raw):
@@ -389,6 +402,48 @@ class Trader:
         self.save()
         if self.tg:
             self.tg.set_commands(COMMANDS)
+        if not self.restart_notice(now, eq):
+            self.start_notice(eq)
+        self.after_start_notes()
+
+    def restart_notice(self, now, eq):
+        """Back after a stop: one short line that says so, how long it was off, and whether /resume is needed.
+        False when this is a first start or the last sign of life is too old to tell (the full notice then)."""
+        stop_ts = self.state.pop("stopped_at", None)
+        last = stop_ts or self.state.get("alive_ts")
+        if not self.ran_before or not last:
+            return False
+        gap = max(0.0, now - float(last))
+        if gap > 86400:
+            return False
+        ver, seen = str(self.cfg["version"]), self.state.get("seen_version")
+        updated = bool(seen) and seen != ver
+        if updated and ver_key(ver) < ver_key(seen):
+            head = f"↩️ v{ver}로 되돌리고 다시 켜졌습니다 ({span(gap)} 꺼져 있었음)"
+        elif updated:
+            head = f"✅ v{ver}로 업데이트하고 다시 켜졌습니다 ({span(gap)} 꺼져 있었음)"
+        else:
+            why = "서버 재시작" if stop_ts else "오류 뒤 자동 재시작"
+            head = f"✅ 다시 켜졌습니다 — {span(gap)} 꺼져 있었음 ({why})"
+        lines = [head, f"{self.mode_ko()} | 선물 {usd(eq['equity'], False)} | 보유 포지션 {len(self.positions)}개"
+                 + (f" | 현물 {usd((self.spot.cache or {}).get('equity', 0.0), False)}"
+                    if self.cfg.get("spot_enabled", True) and self.spot_ready else "")]
+        if self.cfg.get("spot_enabled", True) and not self.spot_ready:
+            lines.append("⚠️ 현물 모듈 준비 실패 — 10분마다 재시도합니다 (/selftest 로 점검)")
+        if self.state.get("blocked"):
+            lines.append(f"⚠️ 신규 진입 차단: {self.state['blocked']}")
+        if self.state.get("paused"):
+            lines.append("⏸ 일시정지 상태 그대로입니다 (/resume 으로 재개)")
+        else:
+            lines.append("하던 대로 운영합니다. 재개를 누를 필요는 없습니다.")
+        if gap >= 600:
+            lines.append(f"⚠️ {span(gap)} 동안 꺼져 있었습니다. 그사이 신호 판단과 손절 옮기기는 멈췄고, 거래소 손절 주문은 "
+                         "유지됐습니다.")
+        self.send("\n".join(lines), keyboard=KEYBOARD, silent=gap < 600 and not updated)
+        self.event("RESTART", gap_s=round(gap), why="update" if updated else ("stop" if stop_ts else "crash"))
+        return True
+
+    def start_notice(self, eq):
         lines = [f"🤖 {self.cfg['bot_name']} v{self.cfg['version']} 시작 — {self.mode_ko()}",
                  f"선물 {usd(eq['equity'], False)} | 감시 {len(self.symbols())}종목 | 1회 위험 {self.cfg['risk_per_trade_pct']}%",
                  f"보유 포지션 {len(self.positions)}개"]
@@ -404,6 +459,8 @@ class Trader:
         if self.state.get("paused"):
             lines.append("⏸ 일시정지 상태입니다 (/resume 으로 재개)")
         self.send("\n".join(lines), keyboard=KEYBOARD)
+
+    def after_start_notes(self):
         ver, seen = str(self.cfg["version"]), self.state.get("seen_version")
         if seen != ver:
             if ver_key(seen or "0") < ver_key("2.5.0"):
@@ -509,6 +566,7 @@ class Trader:
 
     def step(self):
         now = self.now()
+        self.state["alive_ts"] = now  # the last sign of life: after a crash, the restart notice says how long it was off
         self.marks = self.api.mark_prices(self.mark_symbols())
         self.broker.tick(self.marks)
         if now - self.filters_loaded_at > 6 * 3600:
@@ -3437,9 +3495,13 @@ def run(data_dir):
         except Exception as e:
             log.error("update handling failed: %s", e)
     poller.stop()
+    trader.state["stopped_at"] = trader.now()  # the next start says '다시 켜졌습니다' and how long it was off
     trader.save()
     if trader.exit_code is None:
-        trader.send("⏹ 봇이 정지됐습니다. 거래소에 걸린 손절 주문은 그대로 유지됩니다.")
+        # usually systemd restarting the service (Ubuntu's daily automatic updates, around 15~16 KST): no buzz
+        trader.send("⏹ 봇이 꺼집니다(서버 재시작·업데이트 등). 보통 1분 안에 다시 켜지고 '✅ 다시 켜졌습니다'를 보냅니다. "
+                    "10분이 지나도 그 메시지가 없으면 서버를 확인해 주세요. 거래소에 걸린 손절 주문은 그대로 유지됩니다.",
+                    silent=True)
         return 0
     return trader.exit_code
 

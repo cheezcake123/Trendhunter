@@ -519,6 +519,75 @@ class CoolOff(Base):
         self.assertEqual(tr.cfg["risk_per_trade_pct"], 4.0)
 
 
+class RestartNotice(Base):
+    """v2.9.3: after a stop the bot says it is back on, how long it was off and whether /resume is needed."""
+
+    def again(self, **state):
+        st = self.store.load_state()
+        st.update(state)
+        self.store.save_state(st)
+        tr, tg, _ = make_trader(self.fake, self.clock, self.tmp)
+        tr.startup()
+        return tr, tg
+
+    def start(self):
+        tr, tg, self.store = self.make()
+        self.run_for(tr, 600)
+        tr.save()
+        return tr, tg
+
+    def test_first_start_is_the_full_notice(self):
+        tr, tg, store = self.make()
+        self.assertTrue(tg.texts()[0].startswith("🤖 TrendHunter"))
+        self.assertFalse(self.told(tg, "다시 켜졌습니다"))
+
+    def test_quick_restart_after_a_stop(self):
+        tr, tg = self.start()
+        self.clock.advance(14)
+        tr2, tg2 = self.again(stopped_at=self.clock() - 14)
+        text, kw = tg2.sent[0]
+        self.assertTrue(text.startswith("✅ 다시 켜졌습니다 — 14초 꺼져 있었음 (서버 재시작)"), text)
+        self.assertIn("재개를 누를 필요는 없습니다", text)
+        self.assertTrue(kw.get("silent"), "no buzz for the daily restart")
+        self.assertFalse(any(t.startswith("🤖") for t in tg2.texts()))
+        self.assertNotIn("stopped_at", tr2.state)
+
+    def test_restart_after_a_crash_uses_the_last_step(self):
+        tr, tg = self.start()
+        last = tr.state["alive_ts"]
+        self.clock.advance(40)
+        tr2, tg2 = self.again()
+        self.assertIn(f"{int(self.clock() - last)}초 꺼져 있었음 (오류 뒤 자동 재시작)", tg2.texts()[0])
+
+    def test_paused_says_so(self):
+        tr, tg = self.start()
+        tr.state["paused"] = True
+        tr.save()
+        tr2, tg2 = self.again(stopped_at=self.clock())
+        self.assertIn("일시정지 상태 그대로입니다 (/resume", tg2.texts()[0])
+        self.assertNotIn("누를 필요는 없습니다", tg2.texts()[0])
+
+    def test_long_gap_is_loud(self):
+        tr, tg = self.start()
+        self.clock.advance(2 * 3600 + 300)
+        tr2, tg2 = self.again(stopped_at=self.clock() - 2 * 3600 - 300)
+        text, kw = tg2.sent[0]
+        self.assertIn("2시간 5분 꺼져 있었음", text)
+        self.assertIn("⚠️ 2시간 5분 동안 꺼져 있었습니다", text)
+        self.assertFalse(kw.get("silent"))
+
+    def test_after_an_update(self):
+        tr, tg = self.start()
+        tr2, tg2 = self.again(stopped_at=self.clock(), seen_version="2.9.1")
+        self.assertTrue(tg2.texts()[0].startswith(f"✅ v{tr2.cfg['version']}로 업데이트하고 다시 켜졌습니다"))
+        self.assertTrue(any(t.startswith("🆕") for t in tg2.texts()), "and what is new")
+        tr3, tg3 = self.again(stopped_at=self.clock(), seen_version="9.9.9")
+        self.assertTrue(tg3.texts()[0].startswith(f"↩️ v{tr3.cfg['version']}로 되돌리고"))
+
+    def test_span(self):
+        self.assertEqual([B.span(x) for x in (5, 59, 60, 3599, 3600, 3660)], ["5초", "59초", "1분", "59분", "1시간", "1시간 1분"])
+
+
 class Settings(unittest.TestCase):
     def test_config_check(self):
         tmp = tempfile.mkdtemp()
